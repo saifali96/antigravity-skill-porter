@@ -34,36 +34,80 @@ TOOL_REPLACEMENTS = [
     (r"Claude", "Antigravity"),
 ]
 
+
 def sanitize_path_component(name: str) -> str:
     """Ensures a name cannot escape via directory traversal or invalid characters."""
-    cleaned = re.sub(r'[^a-zA-Z0-9_-]', '-', os.path.basename(name.strip()))
-    return cleaned or "unnamed-skill"
+    raw = name.strip()
+    if not raw or raw in (".", "..") or "/" in raw or "\\" in raw or ".." in raw:
+        raise ValueError(f"Invalid path component: {name!r}")
+    cleaned = re.sub(r"[^a-zA-Z0-9_-]", "-", raw).strip("-")
+    if not cleaned:
+        raise ValueError(f"Invalid path component after sanitization: {name!r}")
+    return cleaned
+
 
 def is_safe_subdir(parent: Path, child: Path) -> bool:
-    """Verifies that child path is strictly contained within parent directory."""
+    """Verifies that child path is strictly contained within parent and not a symlink."""
     try:
-        child.resolve().relative_to(parent.resolve())
-        return True
-    except ValueError:
+        if child.is_symlink():
+            return False
+        resolved_parent = parent.resolve()
+        resolved_child = child.resolve()
+        return resolved_child != resolved_parent and resolved_child.is_relative_to(resolved_parent)
+    except (ValueError, OSError):
         return False
 
+
+def _ensure_safe_target(root: Path, target: Path):
+    """Raises ValueError if target escapes root or traverses a symlink."""
+    cur = target
+    while cur != root and cur != cur.parent:
+        if cur.is_symlink():
+            raise ValueError(f"Refusing to write through symlink: {cur}")
+        cur = cur.parent
+    if not is_safe_subdir(root, target):
+        raise ValueError(f"Destination escapes root directory: {target}")
+
+
 def copy_support_tree(src_dir: Path, target_dir: Path):
-    """Copies auxiliary/support files (scripts, resources, references) from src to target."""
+    """Copies auxiliary/support files (preserving binary bytes and modes) from src to target."""
     target_dir.mkdir(parents=True, exist_ok=True)
     for item in src_dir.iterdir():
-        if item.name.lower() in ("skill.md",):
+        if item.name.lower() == "skill.md" or item.is_symlink():
             continue
         dst = target_dir / item.name
+        _ensure_safe_target(target_dir, dst)
         if item.is_dir():
             if dst.exists():
                 shutil.rmtree(dst)
-            shutil.copytree(item, dst)
+            shutil.copytree(item, dst, symlinks=False)
         else:
             shutil.copy2(item, dst)
 
+
+def write_auxiliary_bytes(target_dir: Path, auxiliary_files: Dict[str, bytes]) -> List[str]:
+    """Writes raw auxiliary file bytes and preserves modes when available."""
+    written: List[str] = []
+    for rel_path, payload in auxiliary_files.items():
+        dst = target_dir / rel_path
+        _ensure_safe_target(target_dir, dst)
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        if isinstance(payload, tuple):
+            data, mode = payload
+            dst.write_bytes(data)
+            try:
+                os.chmod(dst, mode)
+            except OSError:
+                pass
+        else:
+            dst.write_bytes(payload)
+        written.append(str(dst))
+    return written
+
+
 def extract_frontmatter(content: str) -> Tuple[Dict[str, str], str]:
     """Parses YAML frontmatter from a markdown file."""
-    meta = {}
+    meta: Dict[str, str] = {}
     body = content
     if content.startswith("---"):
         parts = content.split("---", 2)
@@ -76,6 +120,7 @@ def extract_frontmatter(content: str) -> Tuple[Dict[str, str], str]:
                     meta[key.strip()] = val.strip().strip("\"'")
     return meta, body
 
+
 def serialize_frontmatter(meta: Dict[str, str], body: str) -> str:
     """Builds markdown content with formatted YAML frontmatter."""
     fm_lines = ["---"]
@@ -83,6 +128,7 @@ def serialize_frontmatter(meta: Dict[str, str], body: str) -> str:
         fm_lines.append(f'{k}: "{v}"' if any(c in v for c in ":#[]{}") else f"{k}: {v}")
     fm_lines.append("---")
     return "\n".join(fm_lines) + "\n" + body.lstrip("\r\n")
+
 
 def optimize_for_antigravity(raw_content: str, metadata: Dict[str, str]) -> Tuple[str, Dict[str, str]]:
     """Applies AST-level and regex semantic transformations to optimize for Antigravity."""
@@ -97,7 +143,7 @@ def optimize_for_antigravity(raw_content: str, metadata: Dict[str, str]) -> Tupl
         subagent_pattern,
         "invoke parallel subagents using invoke_subagent with Subagents array",
         updated_content,
-        flags=re.IGNORECASE
+        flags=re.IGNORECASE,
     )
 
     # Artifact generation hint
@@ -118,6 +164,7 @@ def optimize_for_antigravity(raw_content: str, metadata: Dict[str, str]) -> Tupl
     final_doc = serialize_frontmatter(updated_meta, updated_body)
     return final_doc, updated_meta
 
+
 def show_diff(original: str, optimized: str):
     """Prints a unified diff between the source skill and the optimized version."""
     orig_lines = original.splitlines(keepends=True)
@@ -131,14 +178,16 @@ def show_diff(original: str, optimized: str):
     print("=" * 60)
     print("DIFF: Optimizations applied for Google Antigravity")
     print("=" * 60)
-    sys.stdout.reconfigure(encoding="utf-8")
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
     for line in diff:
         sys.stdout.write(line)
     print("=" * 60)
 
-def resolve_source(source_arg: str) -> Tuple[str, Optional[Path], Dict[str, str]]:
+
+def resolve_source(source_arg: str) -> Tuple[str, Optional[Path], Dict[str, object]]:
     """Fetches skill content from local directory, file, or remote GitHub URL."""
-    auxiliary_files = {}
+    auxiliary_files: Dict[str, object] = {}
 
     # 1. GitHub URL
     if source_arg.startswith("http://") or source_arg.startswith("https://"):
@@ -177,32 +226,30 @@ def resolve_source(source_arg: str) -> Tuple[str, Optional[Path], Dict[str, str]
 
     content = skill_file.read_text(encoding="utf-8")
 
-    # Capture auxiliary files
+    # Capture auxiliary files as raw bytes + file mode (including assets/, references/, scripts/, examples/, resources/)
     for root, _, files in os.walk(local_path):
         for file in files:
             full_p = Path(root) / file
-            if full_p == skill_file:
+            if full_p == skill_file or full_p.is_symlink():
                 continue
             rel_p = full_p.relative_to(local_path)
-            try:
-                auxiliary_files[str(rel_p)] = full_p.read_text(encoding="utf-8")
-            except Exception:
-                pass
+            auxiliary_files[str(rel_p)] = (full_p.read_bytes(), full_p.stat().st_mode)
 
     return content, local_path, auxiliary_files
+
 
 def install_skill(
     skill_name: str,
     optimized_content: str,
     description: str,
-    auxiliary_files: Dict[str, str],
+    auxiliary_files: Dict[str, object],
     global_install: bool = True,
     workspace_install: bool = False,
     workspace_root: Optional[Path] = None,
-    custom_dest: Optional[Path] = None
+    custom_dest: Optional[Path] = None,
 ) -> List[str]:
     """Installs the optimized skill into Antigravity plugin and skill directories."""
-    installed_paths = []
+    installed_paths: List[str] = []
     user_home = Path(os.path.expanduser("~"))
     safe_name = sanitize_path_component(skill_name)
 
@@ -210,22 +257,24 @@ def install_skill(
     if custom_dest:
         dest_root = Path(os.path.expanduser(str(custom_dest)))
         dest_skill_dir = dest_root / safe_name
+        _ensure_safe_target(dest_root, dest_skill_dir)
         dest_skill_dir.mkdir(parents=True, exist_ok=True)
         skill_file = dest_skill_dir / "SKILL.md"
         skill_file.write_text(optimized_content, encoding="utf-8")
         installed_paths.append(str(skill_file))
-        for rel_path, fcontent in auxiliary_files.items():
-            dest_f = dest_skill_dir / rel_path
-            dest_f.parent.mkdir(parents=True, exist_ok=True)
-            dest_f.write_text(fcontent, encoding="utf-8")
-            installed_paths.append(str(dest_f))
+        installed_paths.extend(write_auxiliary_bytes(dest_skill_dir, auxiliary_files))
 
     # 2. Global Plugin and Skill Paths
     if global_install and not custom_dest:
         config_dir = user_home / ".gemini" / "config"
-        plugin_dir = config_dir / "plugins" / safe_name
+        plugins_root = config_dir / "plugins"
+        skills_root = config_dir / "skills"
+        plugin_dir = plugins_root / safe_name
         plugin_skill_dir = plugin_dir / "skills" / safe_name
-        global_skill_dir = config_dir / "skills" / safe_name
+        global_skill_dir = skills_root / safe_name
+
+        _ensure_safe_target(plugins_root, plugin_skill_dir)
+        _ensure_safe_target(skills_root, global_skill_dir)
 
         plugin_skill_dir.mkdir(parents=True, exist_ok=True)
         global_skill_dir.mkdir(parents=True, exist_ok=True)
@@ -233,7 +282,7 @@ def install_skill(
         # plugin.json
         manifest = {
             "name": safe_name,
-            "description": description
+            "description": description,
         }
         (plugin_dir / "plugin.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
         installed_paths.append(str(plugin_dir / "plugin.json"))
@@ -245,37 +294,32 @@ def install_skill(
         (global_skill_dir / "SKILL.md").write_text(optimized_content, encoding="utf-8")
         installed_paths.append(str(global_skill_dir / "SKILL.md"))
 
-        # Auxiliary files
-        for rel_path, fcontent in auxiliary_files.items():
-            dest_plugin = plugin_skill_dir / rel_path
-            dest_global = global_skill_dir / rel_path
-            dest_plugin.parent.mkdir(parents=True, exist_ok=True)
-            dest_global.parent.mkdir(parents=True, exist_ok=True)
-            dest_plugin.write_text(fcontent, encoding="utf-8")
-            dest_global.write_text(fcontent, encoding="utf-8")
-            installed_paths.append(str(dest_plugin))
+        installed_paths.extend(write_auxiliary_bytes(plugin_skill_dir, auxiliary_files))
+        write_auxiliary_bytes(global_skill_dir, auxiliary_files)
 
     # 3. Workspace Install
     if workspace_install:
         root = workspace_root or Path.cwd()
-        ws_skill_dir = root / ".agents" / "skills" / safe_name
+        ws_root = root / ".agents" / "skills"
+        ws_skill_dir = ws_root / safe_name
+        _ensure_safe_target(ws_root, ws_skill_dir)
         ws_skill_dir.mkdir(parents=True, exist_ok=True)
         (ws_skill_dir / "SKILL.md").write_text(optimized_content, encoding="utf-8")
         installed_paths.append(str(ws_skill_dir / "SKILL.md"))
-        for rel_path, fcontent in auxiliary_files.items():
-            dest_ws = ws_skill_dir / rel_path
-            dest_ws.parent.mkdir(parents=True, exist_ok=True)
-            dest_ws.write_text(fcontent, encoding="utf-8")
-            installed_paths.append(str(dest_ws))
+        installed_paths.extend(write_auxiliary_bytes(ws_skill_dir, auxiliary_files))
+
+    if not installed_paths:
+        raise RuntimeError("No installation scope selected; zero files were installed.")
 
     return installed_paths
+
 
 def port_plugin_repo(
     repo_path: Path,
     dry_run: bool = False,
     workspace: bool = False,
     no_global: bool = False,
-    custom_dest: Optional[Path] = None
+    custom_dest: Optional[Path] = None,
 ):
     """Ports a repository containing multiple skills into an Antigravity plugin and skills."""
     claude_plugin_json = repo_path / ".claude-plugin" / "plugin.json"
@@ -283,12 +327,9 @@ def port_plugin_repo(
     plugin_desc = f"Antigravity plugin ported from {repo_path.name}"
 
     if claude_plugin_json.exists():
-        try:
-            data = json.loads(claude_plugin_json.read_text(encoding="utf-8"))
-            plugin_name = data.get("name", plugin_name)
-            plugin_desc = data.get("description", plugin_desc)
-        except Exception:
-            pass
+        data = json.loads(claude_plugin_json.read_text(encoding="utf-8"))
+        plugin_name = data.get("name", plugin_name)
+        plugin_desc = data.get("description", plugin_desc)
 
     plugin_name = sanitize_path_component(plugin_name)
 
@@ -304,18 +345,16 @@ def port_plugin_repo(
     plugin_dir = plugins_root / plugin_name
     global_skills_dir = user_home / ".gemini" / "config" / "skills"
 
-    if not is_safe_subdir(plugins_root, plugin_dir):
-        raise ValueError(f"Dangerous plugin directory traversal detected: {plugin_dir}")
-
     if not dry_run and not no_global and not custom_dest:
+        _ensure_safe_target(plugins_root, plugin_dir)
         plugin_dir.mkdir(parents=True, exist_ok=True)
         manifest = {
             "name": plugin_name,
-            "description": plugin_desc
+            "description": plugin_desc,
         }
         (plugin_dir / "plugin.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
 
-    all_installed = []
+    all_installed: List[str] = []
     for sdir in sorted(skill_dirs):
         skill_file = sdir / "SKILL.md"
         if not skill_file.exists():
@@ -324,7 +363,7 @@ def port_plugin_repo(
             continue
 
         content = skill_file.read_text(encoding="utf-8")
-        meta, body = extract_frontmatter(content)
+        meta, _ = extract_frontmatter(content)
         if "name" not in meta:
             meta["name"] = sdir.name
 
@@ -335,25 +374,28 @@ def port_plugin_repo(
         if not dry_run:
             if custom_dest:
                 target_custom = custom_dest / sname
+                _ensure_safe_target(custom_dest, target_custom)
                 copy_support_tree(sdir, target_custom)
                 (target_custom / "SKILL.md").write_text(opt_content, encoding="utf-8")
                 all_installed.append(str(target_custom / "SKILL.md"))
 
             if not no_global and not custom_dest:
-                # Install into plugin
                 target_plugin_skill = plugin_dir / "skills" / sname
+                _ensure_safe_target(plugins_root, target_plugin_skill)
                 copy_support_tree(sdir, target_plugin_skill)
                 (target_plugin_skill / "SKILL.md").write_text(opt_content, encoding="utf-8")
                 all_installed.append(str(target_plugin_skill / "SKILL.md"))
 
-                # Install into global skills root
                 target_global = global_skills_dir / sname
+                _ensure_safe_target(global_skills_dir, target_global)
                 copy_support_tree(sdir, target_global)
                 (target_global / "SKILL.md").write_text(opt_content, encoding="utf-8")
                 all_installed.append(str(target_global / "SKILL.md"))
 
             if workspace:
-                target_ws = Path.cwd() / ".agents" / "skills" / sname
+                ws_root = Path.cwd() / ".agents" / "skills"
+                target_ws = ws_root / sname
+                _ensure_safe_target(ws_root, target_ws)
                 copy_support_tree(sdir, target_ws)
                 (target_ws / "SKILL.md").write_text(opt_content, encoding="utf-8")
                 all_installed.append(str(target_ws / "SKILL.md"))
@@ -361,11 +403,14 @@ def port_plugin_repo(
     if dry_run:
         print(f"\n[+] Dry run complete for {len(skill_dirs)} skills in '{plugin_name}'. No files written.")
     else:
+        if not all_installed:
+            raise RuntimeError("No installation scope selected; zero files were installed.")
         print(f"\n[V] Successfully installed Antigravity skills from '{plugin_name}' ({len(all_installed)} items):")
         for p in all_installed[:10]:
             print(f"  - {p}")
         if len(all_installed) > 10:
             print(f"  ... and {len(all_installed) - 10} more.")
+
 
 def main():
     parser = argparse.ArgumentParser(description="Antigravity Skill Porter & Optimizer")
@@ -397,13 +442,15 @@ def main():
             dry_run=args.dry_run,
             workspace=args.workspace,
             no_global=skip_global,
-            custom_dest=custom_dest
+            custom_dest=custom_dest,
         )
         return
 
     # Check for whole GitHub repo (without specific tree path)
     if ("github.com" in source) and ("/tree/" not in source) and ("/blob/" not in source):
-        import tempfile, subprocess
+        import subprocess
+        import tempfile
+
         with tempfile.TemporaryDirectory() as tmpdir:
             print(f"[*] Cloning repository to inspect structure: {source}...")
             res = subprocess.run(["git", "clone", "--depth=1", source, tmpdir], capture_output=True, text=True)
@@ -413,17 +460,17 @@ def main():
                     dry_run=args.dry_run,
                     workspace=args.workspace,
                     no_global=skip_global,
-                    custom_dest=custom_dest
+                    custom_dest=custom_dest,
                 )
                 return
 
     try:
-        raw_content, local_base, aux_files = resolve_source(source)
+        raw_content, _, aux_files = resolve_source(source)
     except Exception as e:
         print(f"[-] Error reading source: {e}", file=sys.stderr)
         sys.exit(1)
 
-    metadata, body = extract_frontmatter(raw_content)
+    metadata, _ = extract_frontmatter(raw_content)
     if args.name:
         metadata["name"] = args.name
 
@@ -462,13 +509,14 @@ def main():
         global_install=not skip_global,
         workspace_install=args.workspace,
         workspace_root=Path.cwd(),
-        custom_dest=custom_dest
+        custom_dest=custom_dest,
     )
 
     print("\n[V] Successfully installed Antigravity Skill & Plugin:")
     for path in installed:
         print(f"  - {path}")
     print("\n[+] Done! You can now invoke this skill in Antigravity.")
+
 
 if __name__ == "__main__":
     main()
