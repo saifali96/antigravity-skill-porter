@@ -109,3 +109,7 @@ If this tool saved you time or improved your Antigravity workflows, **please dro
 ## 📄 License
 
 MIT © [Pranav-Nexus](https://github.com/Pranav-Nexus)
+
+---
+
+Built by **[Pranav H](https://pranav-nexus.github.io/)** — [Portfolio](https://pranav-nexus.github.io/)
